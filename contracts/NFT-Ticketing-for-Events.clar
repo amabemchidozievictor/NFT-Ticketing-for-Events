@@ -13,9 +13,15 @@
 (define-constant ERR-EVENT-ENDED (err u108))
 (define-constant ERR-ALREADY-USED (err u109))
 (define-constant ERR-INSUFFICIENT-PAYMENT (err u110))
+(define-constant ERR-AUCTION-NOT-FOUND (err u111))
+(define-constant ERR-AUCTION-ENDED (err u112))
+(define-constant ERR-BID-TOO-LOW (err u113))
+(define-constant ERR-AUCTION-NOT-ENDED (err u114))
+(define-constant ERR-AUCTION-EXISTS (err u115))
 
 (define-data-var next-ticket-id uint u1)
 (define-data-var next-event-id uint u1)
+(define-data-var next-auction-id uint u1)
 
 (define-map events
   uint
@@ -49,6 +55,22 @@
 
 (define-map event-ticket-count uint uint)
 (define-map user-event-tickets {user: principal, event-id: uint} uint)
+
+(define-map auctions
+  uint
+  {
+    ticket-id: uint,
+    seller: principal,
+    starting-price: uint,
+    current-price: uint,
+    highest-bidder: (optional principal),
+    end-block: uint,
+    active: bool,
+    finalized: bool
+  }
+)
+
+(define-map ticket-auctions uint uint)
 
 (define-public (create-event 
   (name (string-ascii 64))
@@ -232,6 +254,140 @@
   (map-get? tickets ticket-id)
 )
 
+(define-public (create-auction
+  (ticket-id uint)
+  (starting-price uint)
+  (duration-blocks uint)
+)
+  (let (
+    (ticket (unwrap! (map-get? tickets ticket-id) ERR-TICKET-NOT-FOUND))
+    (event (unwrap! (map-get? events (get event-id ticket)) ERR-EVENT-NOT-FOUND))
+    (owner (unwrap! (nft-get-owner? event-ticket ticket-id) ERR-TICKET-NOT-FOUND))
+    (auction-id (var-get next-auction-id))
+  )
+    (asserts! (is-eq tx-sender owner) ERR-NOT-AUTHORIZED)
+    (asserts! (not (get used ticket)) ERR-ALREADY-USED)
+    (asserts! (> (get date event) stacks-block-height) ERR-EVENT-ENDED)
+    (asserts! (is-none (map-get? ticket-auctions ticket-id)) ERR-AUCTION-EXISTS)
+    (asserts! (> starting-price u0) ERR-INVALID-PRICE)
+    (asserts! (> duration-blocks u0) ERR-INVALID-PRICE)
+    
+    (map-set auctions auction-id
+      {
+        ticket-id: ticket-id,
+        seller: owner,
+        starting-price: starting-price,
+        current-price: starting-price,
+        highest-bidder: none,
+        end-block: (+ stacks-block-height duration-blocks),
+        active: true,
+        finalized: false
+      }
+    )
+    
+    (map-set ticket-auctions ticket-id auction-id)
+    (var-set next-auction-id (+ auction-id u1))
+    (ok auction-id)
+  )
+)
+
+(define-public (place-bid (auction-id uint) (bid-amount uint))
+  (let (
+    (auction (unwrap! (map-get? auctions auction-id) ERR-AUCTION-NOT-FOUND))
+    (ticket (unwrap! (map-get? tickets (get ticket-id auction)) ERR-TICKET-NOT-FOUND))
+    (event (unwrap! (map-get? events (get event-id ticket)) ERR-EVENT-NOT-FOUND))
+  )
+    (asserts! (get active auction) ERR-AUCTION-NOT-FOUND)
+    (asserts! (> (get end-block auction) stacks-block-height) ERR-AUCTION-ENDED)
+    (asserts! (> bid-amount (get current-price auction)) ERR-BID-TOO-LOW)
+    (asserts! (<= bid-amount (get price-ceiling event)) ERR-PRICE-CEILING-EXCEEDED)
+    (asserts! (not (is-eq tx-sender (get seller auction))) ERR-NOT-AUTHORIZED)
+    
+    (match (get highest-bidder auction)
+      previous-bidder (try! (stx-transfer? (get current-price auction) (as-contract tx-sender) previous-bidder))
+      true
+    )
+    
+    (try! (stx-transfer? bid-amount tx-sender (as-contract tx-sender)))
+    
+    (map-set auctions auction-id
+      (merge auction
+        {
+          current-price: bid-amount,
+          highest-bidder: (some tx-sender)
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (finalize-auction (auction-id uint))
+  (let (
+    (auction (unwrap! (map-get? auctions auction-id) ERR-AUCTION-NOT-FOUND))
+    (ticket-id (get ticket-id auction))
+    (ticket (unwrap! (map-get? tickets ticket-id) ERR-TICKET-NOT-FOUND))
+    (seller (get seller auction))
+  )
+    (asserts! (get active auction) ERR-AUCTION-NOT-FOUND)
+    (asserts! (<= (get end-block auction) stacks-block-height) ERR-AUCTION-NOT-ENDED)
+    (asserts! (not (get finalized auction)) ERR-AUCTION-NOT-FOUND)
+    
+    (match (get highest-bidder auction)
+      winner (begin
+        (try! (as-contract (stx-transfer? (get current-price auction) tx-sender seller)))
+        (try! (nft-transfer? event-ticket ticket-id seller winner))
+        (map-set tickets ticket-id
+          (merge ticket
+            {
+              current-price: (get current-price auction),
+              resale-count: (+ (get resale-count ticket) u1),
+              owner: winner
+            }
+          )
+        )
+      )
+      true
+    )
+    
+    (map-set auctions auction-id
+      (merge auction
+        {
+          active: false,
+          finalized: true
+        }
+      )
+    )
+    
+    (map-delete ticket-auctions ticket-id)
+    (ok true)
+  )
+)
+
+(define-public (cancel-auction (auction-id uint))
+  (let (
+    (auction (unwrap! (map-get? auctions auction-id) ERR-AUCTION-NOT-FOUND))
+    (seller (get seller auction))
+    (ticket-id (get ticket-id auction))
+  )
+    (asserts! (is-eq tx-sender seller) ERR-NOT-AUTHORIZED)
+    (asserts! (get active auction) ERR-AUCTION-NOT-FOUND)
+    (asserts! (is-none (get highest-bidder auction)) ERR-BID-TOO-LOW)
+    
+    (map-set auctions auction-id
+      (merge auction
+        {
+          active: false,
+          finalized: true
+        }
+      )
+    )
+    
+    (map-delete ticket-auctions ticket-id)
+    (ok true)
+  )
+)
+
 (define-read-only (get-event-ticket-count (event-id uint))
   (default-to u0 (map-get? event-ticket-count event-id))
 )
@@ -278,5 +434,26 @@
       none
     )
     none
+  )
+)
+
+(define-read-only (get-auction (auction-id uint))
+  (map-get? auctions auction-id)
+)
+
+(define-read-only (get-ticket-auction (ticket-id uint))
+  (match (map-get? ticket-auctions ticket-id)
+    auction-id (map-get? auctions auction-id)
+    none
+  )
+)
+
+(define-read-only (is-auction-active (auction-id uint))
+  (match (map-get? auctions auction-id)
+    auction (and
+      (get active auction)
+      (> (get end-block auction) stacks-block-height)
+    )
+    false
   )
 )
