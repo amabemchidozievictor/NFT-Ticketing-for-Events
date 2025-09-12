@@ -18,10 +18,15 @@
 (define-constant ERR-BID-TOO-LOW (err u113))
 (define-constant ERR-AUCTION-NOT-ENDED (err u114))
 (define-constant ERR-AUCTION-EXISTS (err u115))
+(define-constant ERR-BUNDLE-NOT-FOUND (err u116))
+(define-constant ERR-BUNDLE-INACTIVE (err u117))
+(define-constant ERR-BUNDLE-SOLD-OUT (err u118))
+(define-constant ERR-INVALID-BUNDLE-SIZE (err u119))
 
 (define-data-var next-ticket-id uint u1)
 (define-data-var next-event-id uint u1)
 (define-data-var next-auction-id uint u1)
+(define-data-var next-bundle-id uint u1)
 
 (define-map events
   uint
@@ -71,6 +76,25 @@
 )
 
 (define-map ticket-auctions uint uint)
+
+(define-map bundles
+  uint
+  {
+    event-id: uint,
+    name: (string-ascii 64),
+    ticket-count: uint,
+    discount-percent: uint,
+    max-purchases: uint,
+    current-purchases: uint,
+    active: bool,
+    creator: principal
+  }
+)
+
+(define-map bundle-purchases
+  {bundle-id: uint, buyer: principal}
+  uint
+)
 
 (define-public (create-event 
   (name (string-ascii 64))
@@ -453,6 +477,152 @@
     auction (and
       (get active auction)
       (> (get end-block auction) stacks-block-height)
+    )
+    false
+  )
+)
+
+(define-public (create-bundle
+  (event-id uint)
+  (name (string-ascii 64))
+  (ticket-count uint)
+  (discount-percent uint)
+  (max-purchases uint)
+)
+  (let (
+    (event (unwrap! (map-get? events event-id) ERR-EVENT-NOT-FOUND))
+    (bundle-id (var-get next-bundle-id))
+  )
+    (asserts! (is-eq tx-sender (get organizer event)) ERR-NOT-AUTHORIZED)
+    (asserts! (get active event) ERR-EVENT-NOT-FOUND)
+    (asserts! (> (get date event) stacks-block-height) ERR-EVENT-ENDED)
+    (asserts! (and (>= ticket-count u2) (<= ticket-count u10)) ERR-INVALID-BUNDLE-SIZE)
+    (asserts! (and (> discount-percent u0) (<= discount-percent u50)) ERR-INVALID-PRICE)
+    (asserts! (> max-purchases u0) ERR-INVALID-PRICE)
+    
+    (map-set bundles bundle-id
+      {
+        event-id: event-id,
+        name: name,
+        ticket-count: ticket-count,
+        discount-percent: discount-percent,
+        max-purchases: max-purchases,
+        current-purchases: u0,
+        active: true,
+        creator: tx-sender
+      }
+    )
+    
+    (var-set next-bundle-id (+ bundle-id u1))
+    (ok bundle-id)
+  )
+)
+
+(define-public (purchase-bundle
+  (bundle-id uint)
+  (seat-number (string-ascii 16))
+  (tier (string-ascii 16))
+)
+  (let (
+    (bundle (unwrap! (map-get? bundles bundle-id) ERR-BUNDLE-NOT-FOUND))
+    (event (unwrap! (map-get? events (get event-id bundle)) ERR-EVENT-NOT-FOUND))
+    (base-price (get base-price event))
+    (total-base-price (* base-price (get ticket-count bundle)))
+    (discount-amount (/ (* total-base-price (get discount-percent bundle)) u100))
+    (final-price (- total-base-price discount-amount))
+    (current-count (default-to u0 (map-get? event-ticket-count (get event-id bundle))))
+    (user-purchases (default-to u0 (map-get? bundle-purchases {bundle-id: bundle-id, buyer: tx-sender})))
+  )
+    (asserts! (get active bundle) ERR-BUNDLE-INACTIVE)
+    (asserts! (get active event) ERR-EVENT-NOT-FOUND)
+    (asserts! (> (get date event) stacks-block-height) ERR-EVENT-ENDED)
+    (asserts! (< (get current-purchases bundle) (get max-purchases bundle)) ERR-BUNDLE-SOLD-OUT)
+    (asserts! (is-eq user-purchases u0) ERR-ALREADY-OWNED)
+    (asserts! (<= (+ current-count (get ticket-count bundle)) (get max-tickets event)) ERR-INVALID-PRICE)
+    
+    (try! (stx-transfer? final-price tx-sender (get organizer event)))
+    
+    (map-set bundles bundle-id
+      (merge bundle
+        {
+          current-purchases: (+ (get current-purchases bundle) u1)
+        }
+      )
+    )
+    
+    (map-set bundle-purchases
+      {bundle-id: bundle-id, buyer: tx-sender}
+      (get ticket-count bundle)
+    )
+    
+    (ok bundle-id)
+  )
+)
+
+(define-public (mint-bundle-ticket
+  (bundle-id uint)
+  (seat-number (string-ascii 16))
+  (tier (string-ascii 16))
+)
+  (let (
+    (bundle (unwrap! (map-get? bundles bundle-id) ERR-BUNDLE-NOT-FOUND))
+    (event (unwrap! (map-get? events (get event-id bundle)) ERR-EVENT-NOT-FOUND))
+    (user-purchased (default-to u0 (map-get? bundle-purchases {bundle-id: bundle-id, buyer: tx-sender})))
+  )
+    (asserts! (> user-purchased u0) ERR-NOT-AUTHORIZED)
+    (asserts! (get active event) ERR-EVENT-NOT-FOUND)
+    (asserts! (> (get date event) stacks-block-height) ERR-EVENT-ENDED)
+    
+    (mint-ticket (get event-id bundle) seat-number tier tx-sender)
+  )
+)
+
+(define-public (deactivate-bundle (bundle-id uint))
+  (let ((bundle (unwrap! (map-get? bundles bundle-id) ERR-BUNDLE-NOT-FOUND)))
+    (asserts! (is-eq tx-sender (get creator bundle)) ERR-NOT-AUTHORIZED)
+    (map-set bundles bundle-id
+      (merge bundle { active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-bundle (bundle-id uint))
+  (map-get? bundles bundle-id)
+)
+
+(define-read-only (get-bundle-price (bundle-id uint))
+  (match (map-get? bundles bundle-id)
+    bundle (match (map-get? events (get event-id bundle))
+      event (let (
+        (base-price (get base-price event))
+        (total-base-price (* base-price (get ticket-count bundle)))
+        (discount-amount (/ (* total-base-price (get discount-percent bundle)) u100))
+      )
+        (some (- total-base-price discount-amount))
+      )
+      none
+    )
+    none
+  )
+)
+
+(define-read-only (get-user-bundle-purchases (bundle-id uint) (user principal))
+  (default-to u0 (map-get? bundle-purchases {bundle-id: bundle-id, buyer: user}))
+)
+
+(define-read-only (is-bundle-available (bundle-id uint))
+  (match (map-get? bundles bundle-id)
+    bundle (and
+      (get active bundle)
+      (< (get current-purchases bundle) (get max-purchases bundle))
+      (match (map-get? events (get event-id bundle))
+        event (and
+          (get active event)
+          (> (get date event) stacks-block-height)
+        )
+        false
+      )
     )
     false
   )
