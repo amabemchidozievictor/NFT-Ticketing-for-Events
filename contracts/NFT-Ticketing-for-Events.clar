@@ -22,11 +22,14 @@
 (define-constant ERR-BUNDLE-INACTIVE (err u117))
 (define-constant ERR-BUNDLE-SOLD-OUT (err u118))
 (define-constant ERR-INVALID-BUNDLE-SIZE (err u119))
+(define-constant ERR-ANALYTICS-NOT-FOUND (err u120))
+(define-constant ERR-INVALID-TIME-PERIOD (err u121))
 
 (define-data-var next-ticket-id uint u1)
 (define-data-var next-event-id uint u1)
 (define-data-var next-auction-id uint u1)
 (define-data-var next-bundle-id uint u1)
+(define-data-var next-analytics-id uint u1)
 
 (define-map events
   uint
@@ -96,6 +99,47 @@
   uint
 )
 
+;; Event Analytics Maps
+(define-map event-analytics
+  uint
+  {
+    total-revenue: uint,
+    tickets-sold: uint,
+    peak-sales-block: uint,
+    peak-daily-sales: uint,
+    average-price: uint,
+    first-sale-block: uint,
+    sellout-block: (optional uint),
+    total-resales: uint,
+    resale-revenue: uint,
+    bundle-sales: uint,
+    bundle-revenue: uint
+  }
+)
+
+(define-map daily-sales-metrics
+  {event-id: uint, day-block: uint}
+  {
+    sales-count: uint,
+    revenue: uint,
+    resale-count: uint,
+    resale-revenue: uint,
+    bundle-sales: uint,
+    bundle-revenue: uint
+  }
+)
+
+(define-map tier-analytics
+  {event-id: uint, tier: (string-ascii 16)}
+  {
+    tickets-sold: uint,
+    total-revenue: uint,
+    average-price: uint,
+    resale-count: uint,
+    resale-revenue: uint
+  }
+)
+
 (define-public (create-event 
   (name (string-ascii 64))
   (venue (string-ascii 64))
@@ -126,6 +170,7 @@
       }
     )
     (map-set event-ticket-count event-id u0)
+    (init-event-analytics event-id)
     (var-set next-event-id (+ event-id u1))
     (ok event-id)
   )
@@ -181,7 +226,10 @@
     (asserts! (> (get date event) stacks-block-height) ERR-EVENT-ENDED)
     
     (try! (stx-transfer? ticket-price tx-sender (get organizer event)))
-    (mint-ticket event-id seat-number tier tx-sender)
+    (let ((ticket-id-result (try! (mint-ticket event-id seat-number tier tx-sender))))
+      (record-ticket-sale-analytics event-id ticket-price tier false)
+      (ok ticket-id-result)
+    )
   )
 )
 
@@ -214,6 +262,7 @@
         }
       )
     )
+    (record-ticket-sale-analytics (get event-id ticket) new-price (get tier ticket) true)
     (ok true)
   )
 )
@@ -255,6 +304,217 @@
       (merge event { price-ceiling: new-ceiling })
     )
     (ok true)
+  )
+)
+
+;; Analytics Helper Functions
+(define-private (init-event-analytics (event-id uint))
+  (begin
+    (map-set event-analytics event-id
+      {
+        total-revenue: u0,
+        tickets-sold: u0,
+        peak-sales-block: u0,
+        peak-daily-sales: u0,
+        average-price: u0,
+        first-sale-block: u0,
+        sellout-block: none,
+        total-resales: u0,
+        resale-revenue: u0,
+        bundle-sales: u0,
+        bundle-revenue: u0
+      }
+    )
+    true
+  )
+)
+
+(define-private (get-day-block (height uint))
+  ;; Convert block height to day (assuming 144 blocks per day)
+  (/ height u144)
+)
+
+(define-private (record-ticket-sale-analytics
+  (event-id uint)
+  (price uint)
+  (tier (string-ascii 16))
+  (is-resale bool)
+)
+  (let (
+    (current-analytics (default-to 
+      {
+        total-revenue: u0,
+        tickets-sold: u0,
+        peak-sales-block: u0,
+        peak-daily-sales: u0,
+        average-price: u0,
+        first-sale-block: u0,
+        sellout-block: none,
+        total-resales: u0,
+        resale-revenue: u0,
+        bundle-sales: u0,
+        bundle-revenue: u0
+      }
+      (map-get? event-analytics event-id)
+    ))
+    (day-block (get-day-block stacks-block-height))
+    (current-daily (default-to
+      {
+        sales-count: u0,
+        revenue: u0,
+        resale-count: u0,
+        resale-revenue: u0,
+        bundle-sales: u0,
+        bundle-revenue: u0
+      }
+      (map-get? daily-sales-metrics {event-id: event-id, day-block: day-block})
+    ))
+    (current-tier (default-to
+      {
+        tickets-sold: u0,
+        total-revenue: u0,
+        average-price: u0,
+        resale-count: u0,
+        resale-revenue: u0
+      }
+      (map-get? tier-analytics {event-id: event-id, tier: tier})
+    ))
+    (new-total-tickets (if is-resale (get tickets-sold current-analytics) (+ (get tickets-sold current-analytics) u1)))
+    (new-total-revenue (+ (get total-revenue current-analytics) price))
+    (new-average-price (if (> new-total-tickets u0) (/ new-total-revenue new-total-tickets) u0))
+    (first-sale (if (and (not is-resale) (is-eq (get first-sale-block current-analytics) u0)) stacks-block-height (get first-sale-block current-analytics)))
+  )
+    ;; Update event analytics
+    (map-set event-analytics event-id
+      (merge current-analytics
+        {
+          total-revenue: new-total-revenue,
+          tickets-sold: new-total-tickets,
+          average-price: new-average-price,
+          first-sale-block: first-sale,
+          total-resales: (if is-resale (+ (get total-resales current-analytics) u1) (get total-resales current-analytics)),
+          resale-revenue: (if is-resale (+ (get resale-revenue current-analytics) price) (get resale-revenue current-analytics))
+        }
+      )
+    )
+    
+    ;; Update daily metrics
+    (map-set daily-sales-metrics {event-id: event-id, day-block: day-block}
+      (merge current-daily
+        {
+          sales-count: (if is-resale (get sales-count current-daily) (+ (get sales-count current-daily) u1)),
+          revenue: (+ (get revenue current-daily) price),
+          resale-count: (if is-resale (+ (get resale-count current-daily) u1) (get resale-count current-daily)),
+          resale-revenue: (if is-resale (+ (get resale-revenue current-daily) price) (get resale-revenue current-daily))
+        }
+      )
+    )
+    
+    ;; Update tier analytics
+    (map-set tier-analytics {event-id: event-id, tier: tier}
+      (merge current-tier
+        {
+          tickets-sold: (if is-resale (get tickets-sold current-tier) (+ (get tickets-sold current-tier) u1)),
+          total-revenue: (+ (get total-revenue current-tier) price),
+          average-price: (let ((tier-tickets (if is-resale (get tickets-sold current-tier) (+ (get tickets-sold current-tier) u1))))
+                          (if (> tier-tickets u0) (/ (+ (get total-revenue current-tier) price) tier-tickets) u0)),
+          resale-count: (if is-resale (+ (get resale-count current-tier) u1) (get resale-count current-tier)),
+          resale-revenue: (if is-resale (+ (get resale-revenue current-tier) price) (get resale-revenue current-tier))
+        }
+      )
+    )
+    true
+  )
+)
+
+(define-private (record-bundle-sale-analytics
+  (event-id uint)
+  (bundle-price uint)
+  (ticket-count uint)
+)
+  (let (
+    (current-analytics (default-to 
+      {
+        total-revenue: u0,
+        tickets-sold: u0,
+        peak-sales-block: u0,
+        peak-daily-sales: u0,
+        average-price: u0,
+        first-sale-block: u0,
+        sellout-block: none,
+        total-resales: u0,
+        resale-revenue: u0,
+        bundle-sales: u0,
+        bundle-revenue: u0
+      }
+      (map-get? event-analytics event-id)
+    ))
+    (day-block (get-day-block stacks-block-height))
+    (current-daily (default-to
+      {
+        sales-count: u0,
+        revenue: u0,
+        resale-count: u0,
+        resale-revenue: u0,
+        bundle-sales: u0,
+        bundle-revenue: u0
+      }
+      (map-get? daily-sales-metrics {event-id: event-id, day-block: day-block})
+    ))
+  )
+    ;; Update event analytics for bundle
+    (map-set event-analytics event-id
+      (merge current-analytics
+        {
+          total-revenue: (+ (get total-revenue current-analytics) bundle-price),
+          tickets-sold: (+ (get tickets-sold current-analytics) ticket-count),
+          bundle-sales: (+ (get bundle-sales current-analytics) u1),
+          bundle-revenue: (+ (get bundle-revenue current-analytics) bundle-price),
+          average-price: (let ((new-total-tickets (+ (get tickets-sold current-analytics) ticket-count))
+                              (new-total-revenue (+ (get total-revenue current-analytics) bundle-price)))
+                         (if (> new-total-tickets u0) (/ new-total-revenue new-total-tickets) u0))
+        }
+      )
+    )
+    
+    ;; Update daily metrics for bundle
+    (map-set daily-sales-metrics {event-id: event-id, day-block: day-block}
+      (merge current-daily
+        {
+          revenue: (+ (get revenue current-daily) bundle-price),
+          bundle-sales: (+ (get bundle-sales current-daily) u1),
+          bundle-revenue: (+ (get bundle-revenue current-daily) bundle-price)
+        }
+      )
+    )
+    true
+  )
+)
+
+(define-public (generate-event-report (event-id uint))
+  (let (
+    (event (unwrap! (map-get? events event-id) ERR-EVENT-NOT-FOUND))
+    (analytics (unwrap! (map-get? event-analytics event-id) ERR-ANALYTICS-NOT-FOUND))
+    (tickets-sold (get tickets-sold analytics))
+    (max-tickets (get max-tickets event))
+    (sellout-percentage (if (> max-tickets u0) (* (/ tickets-sold max-tickets) u100) u0))
+  )
+    (asserts! (is-eq tx-sender (get organizer event)) ERR-NOT-AUTHORIZED)
+    (ok {
+      event-id: event-id,
+      tickets-sold: tickets-sold,
+      max-tickets: max-tickets,
+      sellout-percentage: sellout-percentage,
+      total-revenue: (get total-revenue analytics),
+      average-price: (get average-price analytics),
+      total-resales: (get total-resales analytics),
+      resale-revenue: (get resale-revenue analytics),
+      bundle-sales: (get bundle-sales analytics),
+      bundle-revenue: (get bundle-revenue analytics),
+      roi: (if (> (get base-price event) u0) 
+            (/ (* (get total-revenue analytics) u100) (* (get base-price event) max-tickets))
+            u0)
+    })
   )
 )
 
@@ -555,6 +815,7 @@
       (get ticket-count bundle)
     )
     
+    (record-bundle-sale-analytics (get event-id bundle) final-price (get ticket-count bundle))
     (ok bundle-id)
   )
 )
@@ -625,5 +886,96 @@
       )
     )
     false
+  )
+)
+
+;; Analytics Read-Only Functions
+(define-read-only (get-event-analytics (event-id uint))
+  (map-get? event-analytics event-id)
+)
+
+(define-read-only (get-daily-sales-metrics (event-id uint) (day-block uint))
+  (map-get? daily-sales-metrics {event-id: event-id, day-block: day-block})
+)
+
+(define-read-only (get-tier-analytics (event-id uint) (tier (string-ascii 16)))
+  (map-get? tier-analytics {event-id: event-id, tier: tier})
+)
+
+(define-read-only (calculate-event-roi (event-id uint))
+  (match (map-get? events event-id)
+    event (match (map-get? event-analytics event-id)
+      analytics (let (
+        (base-price (get base-price event))
+        (max-tickets (get max-tickets event))
+        (total-revenue (get total-revenue analytics))
+        (potential-revenue (* base-price max-tickets))
+      )
+        (if (> potential-revenue u0)
+          (some (/ (* total-revenue u100) potential-revenue))
+          none
+        )
+      )
+      none
+    )
+    none
+  )
+)
+
+(define-read-only (get-sales-performance (event-id uint))
+  (match (map-get? event-analytics event-id)
+    analytics (match (map-get? events event-id)
+      event (ok {
+        tickets-sold: (get tickets-sold analytics),
+        max-tickets: (get max-tickets event),
+        sales-percentage: (let ((max-tickets (get max-tickets event)))
+                          (if (> max-tickets u0)
+                            (* (/ (get tickets-sold analytics) max-tickets) u100)
+                            u0)),
+        revenue-efficiency: (let ((base-price (get base-price event)) (max-tickets (get max-tickets event)))
+                            (if (> (* base-price max-tickets) u0)
+                              (* (/ (get total-revenue analytics) (* base-price max-tickets)) u100)
+                              u0)),
+        resale-activity: (get total-resales analytics),
+        bundle-adoption: (get bundle-sales analytics)
+      })
+      ERR-EVENT-NOT-FOUND
+    )
+    ERR-ANALYTICS-NOT-FOUND
+  )
+)
+
+(define-read-only (compare-tier-performance (event-id uint) (tier1 (string-ascii 16)) (tier2 (string-ascii 16)))
+  (let (
+    (tier1-data (map-get? tier-analytics {event-id: event-id, tier: tier1}))
+    (tier2-data (map-get? tier-analytics {event-id: event-id, tier: tier2}))
+  )
+    (match tier1-data
+      t1 (match tier2-data
+        t2 (ok {
+          tier1: tier1,
+          tier1-sales: (get tickets-sold t1),
+          tier1-avg-price: (get average-price t1),
+          tier2: tier2,
+          tier2-sales: (get tickets-sold t2),
+          tier2-avg-price: (get average-price t2),
+          better-performer: (if (> (get total-revenue t1) (get total-revenue t2)) tier1 tier2)
+        })
+        ERR-ANALYTICS-NOT-FOUND
+      )
+      ERR-ANALYTICS-NOT-FOUND
+    )
+  )
+)
+
+(define-read-only (get-peak-sales-day (event-id uint))
+  (match (map-get? event-analytics event-id)
+    analytics (ok {
+      peak-block: (get peak-sales-block analytics),
+      peak-daily-sales: (get peak-daily-sales analytics),
+      first-sale-block: (get first-sale-block analytics),
+      sellout-block: (get sellout-block analytics)
+    })
+    ERR-ANALYTICS-NOT-FOUND
   )
 )
