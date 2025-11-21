@@ -24,12 +24,17 @@
 (define-constant ERR-INVALID-BUNDLE-SIZE (err u119))
 (define-constant ERR-ANALYTICS-NOT-FOUND (err u120))
 (define-constant ERR-INVALID-TIME-PERIOD (err u121))
+(define-constant ERR-WAITLIST-FULL (err u122))
+(define-constant ERR-NOT-ON-WAITLIST (err u123))
+(define-constant ERR-WAITLIST-EXPIRED (err u124))
+(define-constant ERR-NO-PRIORITY-ACCESS (err u125))
 
 (define-data-var next-ticket-id uint u1)
 (define-data-var next-event-id uint u1)
 (define-data-var next-auction-id uint u1)
 (define-data-var next-bundle-id uint u1)
 (define-data-var next-analytics-id uint u1)
+(define-data-var next-waitlist-id uint u1)
 
 (define-map events
   uint
@@ -137,6 +142,39 @@
     average-price: uint,
     resale-count: uint,
     resale-revenue: uint
+  }
+)
+
+(define-map waitlists
+  uint
+  {
+    event-id: uint,
+    max-size: uint,
+    current-size: uint,
+    priority-window-blocks: uint,
+    active: bool,
+    created-block: uint
+  }
+)
+
+(define-map waitlist-entries
+  {waitlist-id: uint, user: principal}
+  {
+    position: uint,
+    joined-block: uint,
+    notified: bool,
+    priority-expires: uint
+  }
+)
+
+(define-map event-waitlists uint uint)
+
+(define-map priority-access
+  {event-id: uint, user: principal}
+  {
+    granted-block: uint,
+    expires-block: uint,
+    used: bool
   }
 )
 
@@ -978,4 +1016,201 @@
     })
     ERR-ANALYTICS-NOT-FOUND
   )
+)
+
+(define-public (create-waitlist
+  (event-id uint)
+  (max-size uint)
+  (priority-window-blocks uint)
+)
+  (let (
+    (event (unwrap! (map-get? events event-id) ERR-EVENT-NOT-FOUND))
+    (waitlist-id (var-get next-waitlist-id))
+  )
+    (asserts! (is-eq tx-sender (get organizer event)) ERR-NOT-AUTHORIZED)
+    (asserts! (get active event) ERR-EVENT-NOT-FOUND)
+    (asserts! (is-none (map-get? event-waitlists event-id)) ERR-AUCTION-EXISTS)
+    (asserts! (> max-size u0) ERR-INVALID-PRICE)
+    (asserts! (> priority-window-blocks u0) ERR-INVALID-PRICE)
+    (map-set waitlists waitlist-id
+      {
+        event-id: event-id,
+        max-size: max-size,
+        current-size: u0,
+        priority-window-blocks: priority-window-blocks,
+        active: true,
+        created-block: stacks-block-height
+      }
+    )
+    (map-set event-waitlists event-id waitlist-id)
+    (var-set next-waitlist-id (+ waitlist-id u1))
+    (ok waitlist-id)
+  )
+)
+
+(define-public (join-waitlist (event-id uint))
+  (let (
+    (event (unwrap! (map-get? events event-id) ERR-EVENT-NOT-FOUND))
+    (waitlist-id (unwrap! (map-get? event-waitlists event-id) ERR-BUNDLE-NOT-FOUND))
+    (waitlist (unwrap! (map-get? waitlists waitlist-id) ERR-BUNDLE-NOT-FOUND))
+  )
+    (asserts! (get active waitlist) ERR-BUNDLE-INACTIVE)
+    (asserts! (get active event) ERR-EVENT-NOT-FOUND)
+    (asserts! (> (get date event) stacks-block-height) ERR-EVENT-ENDED)
+    (asserts! (< (get current-size waitlist) (get max-size waitlist)) ERR-WAITLIST-FULL)
+    (asserts! (is-none (map-get? waitlist-entries {waitlist-id: waitlist-id, user: tx-sender})) ERR-ALREADY-OWNED)
+    (let ((new-position (+ (get current-size waitlist) u1)))
+      (map-set waitlist-entries
+        {waitlist-id: waitlist-id, user: tx-sender}
+        {
+          position: new-position,
+          joined-block: stacks-block-height,
+          notified: false,
+          priority-expires: u0
+        }
+      )
+      (map-set waitlists waitlist-id
+        (merge waitlist
+          {
+            current-size: new-position
+          }
+        )
+      )
+      (ok new-position)
+    )
+  )
+)
+
+(define-public (grant-priority-access
+  (event-id uint)
+  (user principal)
+)
+  (let (
+    (event (unwrap! (map-get? events event-id) ERR-EVENT-NOT-FOUND))
+    (waitlist-id (unwrap! (map-get? event-waitlists event-id) ERR-BUNDLE-NOT-FOUND))
+    (waitlist (unwrap! (map-get? waitlists waitlist-id) ERR-BUNDLE-NOT-FOUND))
+    (entry (unwrap! (map-get? waitlist-entries {waitlist-id: waitlist-id, user: user}) ERR-NOT-ON-WAITLIST))
+    (priority-window (get priority-window-blocks waitlist))
+  )
+    (asserts! (is-eq tx-sender (get organizer event)) ERR-NOT-AUTHORIZED)
+    (asserts! (get active waitlist) ERR-BUNDLE-INACTIVE)
+    (asserts! (not (get notified entry)) ERR-ALREADY-OWNED)
+    (let ((expires-block (+ stacks-block-height priority-window)))
+      (map-set priority-access
+        {event-id: event-id, user: user}
+        {
+          granted-block: stacks-block-height,
+          expires-block: expires-block,
+          used: false
+        }
+      )
+      (map-set waitlist-entries
+        {waitlist-id: waitlist-id, user: user}
+        (merge entry
+          {
+            notified: true,
+            priority-expires: expires-block
+          }
+        )
+      )
+      (ok expires-block)
+    )
+  )
+)
+
+(define-public (purchase-with-priority
+  (event-id uint)
+  (seat-number (string-ascii 16))
+  (tier (string-ascii 16))
+)
+  (let (
+    (event (unwrap! (map-get? events event-id) ERR-EVENT-NOT-FOUND))
+    (access (unwrap! (map-get? priority-access {event-id: event-id, user: tx-sender}) ERR-NO-PRIORITY-ACCESS))
+    (ticket-price (get base-price event))
+  )
+    (asserts! (not (get used access)) ERR-ALREADY-USED)
+    (asserts! (> (get expires-block access) stacks-block-height) ERR-WAITLIST-EXPIRED)
+    (asserts! (get active event) ERR-EVENT-NOT-FOUND)
+    (asserts! (> (get date event) stacks-block-height) ERR-EVENT-ENDED)
+    (try! (stx-transfer? ticket-price tx-sender (get organizer event)))
+    (let ((ticket-id-result (try! (mint-ticket event-id seat-number tier tx-sender))))
+      (map-set priority-access
+        {event-id: event-id, user: tx-sender}
+        (merge access { used: true })
+      )
+      (record-ticket-sale-analytics event-id ticket-price tier false)
+      (ok ticket-id-result)
+    )
+  )
+)
+
+(define-public (leave-waitlist (event-id uint))
+  (let (
+    (waitlist-id (unwrap! (map-get? event-waitlists event-id) ERR-BUNDLE-NOT-FOUND))
+    (waitlist (unwrap! (map-get? waitlists waitlist-id) ERR-BUNDLE-NOT-FOUND))
+    (entry (unwrap! (map-get? waitlist-entries {waitlist-id: waitlist-id, user: tx-sender}) ERR-NOT-ON-WAITLIST))
+  )
+    (map-delete waitlist-entries {waitlist-id: waitlist-id, user: tx-sender})
+    (map-set waitlists waitlist-id
+      (merge waitlist
+        {
+          current-size: (- (get current-size waitlist) u1)
+        }
+      )
+    )
+    (ok true)
+  )
+)
+
+(define-public (close-waitlist (event-id uint))
+  (let (
+    (event (unwrap! (map-get? events event-id) ERR-EVENT-NOT-FOUND))
+    (waitlist-id (unwrap! (map-get? event-waitlists event-id) ERR-BUNDLE-NOT-FOUND))
+    (waitlist (unwrap! (map-get? waitlists waitlist-id) ERR-BUNDLE-NOT-FOUND))
+  )
+    (asserts! (is-eq tx-sender (get organizer event)) ERR-NOT-AUTHORIZED)
+    (map-set waitlists waitlist-id
+      (merge waitlist { active: false })
+    )
+    (ok true)
+  )
+)
+
+(define-read-only (get-waitlist (waitlist-id uint))
+  (map-get? waitlists waitlist-id)
+)
+
+(define-read-only (get-event-waitlist (event-id uint))
+  (match (map-get? event-waitlists event-id)
+    waitlist-id (map-get? waitlists waitlist-id)
+    none
+  )
+)
+
+(define-read-only (get-waitlist-position (event-id uint) (user principal))
+  (match (map-get? event-waitlists event-id)
+    waitlist-id (match (map-get? waitlist-entries {waitlist-id: waitlist-id, user: user})
+      entry (some (get position entry))
+      none
+    )
+    none
+  )
+)
+
+(define-read-only (get-priority-access (event-id uint) (user principal))
+  (map-get? priority-access {event-id: event-id, user: user})
+)
+
+(define-read-only (has-valid-priority (event-id uint) (user principal))
+  (match (map-get? priority-access {event-id: event-id, user: user})
+    access (and
+      (not (get used access))
+      (> (get expires-block access) stacks-block-height)
+    )
+    false
+  )
+)
+
+(define-read-only (get-waitlist-entry (waitlist-id uint) (user principal))
+  (map-get? waitlist-entries {waitlist-id: waitlist-id, user: user})
 )
